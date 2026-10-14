@@ -1,0 +1,14 @@
+# build artifacts
+*.o
+*.d
+*.a
+
+# concurrency binaries
+concurrency/airport-troubles/airport-troubles
+networking/birthday-boy/birthday-boy
+
+# VS Code settings folder
+.vscode/
+
+# reference markdown files
+osn-mp3-*.md
