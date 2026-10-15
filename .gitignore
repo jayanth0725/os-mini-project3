@@ -5,7 +5,7 @@
 
 # concurrency binaries
 concurrency/airport-troubles/airport-troubles
-networking/birthday-boy/birthday-boy
+concurrency/birthday-boy/birthday-boy
 
 # VS Code settings folder
 .vscode/
