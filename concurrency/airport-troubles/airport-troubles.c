@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <limits.h>
 
 #define MAX_SCANNERS 3
 #define MAX_BELT_CAPACITY 2
@@ -32,6 +33,7 @@ typedef struct {
     int global_time;
     int active_threads; // Number of threads executing in the current time step
     int total_students;
+    int students_finished; // Track how many students have fully exited the airport
 
     // Resource Counters
     int scanners_in_use;
@@ -64,6 +66,75 @@ typedef struct {
 } GlobalState;
 
 GlobalState state;
+
+// Thread routines
+
+void* student_routine(void* arg) {
+    StudentData* self = (StudentData*)arg;
+    pthread_mutex_lock(&state.lock);
+
+    // Initial wait for arrival time
+    while (state.global_time < self->target_time) {
+        pthread_cond_wait(&state.clock_cv, &state.lock);
+    }
+
+    // Implement student logic (enter, scan, wait for stamp, collect bag)
+
+    // For now, immediately finish to prevent deadlock
+    state.students_finished++;
+
+    // Always decrement active_threads and signal main before exiting
+    state.active_threads--;
+    pthread_cond_signal(&state.main_cv);
+
+    pthread_mutex_unlock(&state.lock);
+    return NULL;
+}
+
+void* officer_routine(void* arg) {
+    (void)arg;
+    pthread_mutex_lock(&state.lock);
+
+    while (state.current_officer_visits < state.num_officer_arrivals) {
+        while (state.global_time < state.officer_target_time) {
+            pthread_cond_wait(&state.clock_cv, &state.lock);
+        }
+
+        // Implement officer logic (wait for scans, approve batch)
+
+        // For now, mark this visit complete and immediately exit the tick
+        state.current_officer_visits++;
+        if (state.current_officer_visits < state.num_officer_arrivals) {
+            state.officer_target_time = state.officer_arrivals[state.current_officer_visits];
+        } else {
+            state.officer_target_time = -1; // No more visits
+        }
+
+        state.active_threads--;
+        pthread_cond_signal(&state.main_cv);
+    }
+
+    pthread_mutex_unlock(&state.lock);
+    return NULL;
+}
+
+void* handler_routine(void* arg) {
+    int id = *(int*)arg;
+    (void)id;
+    
+    pthread_mutex_lock(&state.lock);
+
+    // Handlers loop indefinitely, waiting for bags to load. Since their target_time is initially -1, the main thread does not wait for them.
+    while (1) {
+        // Implement handler logic (wait for stamped student, load bag)
+
+        // Block indefinitely until implemented
+        pthread_cond_wait(&state.clock_cv, &state.lock);
+    }
+
+    pthread_mutex_unlock(&state.lock);
+    return NULL;
+}
 
 int main() {
     int N;
@@ -123,9 +194,121 @@ int main() {
     // Clean up temporary events array
     free(events);
 
+    // Initialise synchronisation primitives
+    pthread_mutex_init(&state.lock, NULL);
+    pthread_cond_init(&state.clock_cv, NULL);
+    pthread_cond_init(&state.main_cv, NULL);
+    pthread_cond_init(&state.scanner_cv, NULL);
+    pthread_cond_init(&state.officer_cv, NULL);
+    pthread_cond_init(&state.belt_cv, NULL);
+    pthread_cond_init(&state.bag_ready_cv, NULL);
+
+    state.global_time = -1;
+    state.active_threads = 0;
+    state.students_finished = 0;
+
+    // Handlers are active continuously, set to -1 until their threads start
+    state.handler1_target_time = -1;
+    state.handler2_target_time = -1;
+
+    // Allocate thread arrays
+    pthread_t* student_threads = malloc((state.total_students + 1) * sizeof(pthread_t));
+    pthread_t officer_thread;
+    pthread_t handler_threads[2];
+
+    // Spawn student threads
+    for (int i = 1; i <= state.total_students; i++) {
+        pthread_create(&student_threads[i], NULL, student_routine, &state.students[i]);
+    }
+
+    // Spawn officer thread if applicable
+    if (state.num_officer_arrivals > 0) {
+        pthread_create(&officer_thread, NULL, officer_routine, NULL);
+    }
+
+    // Spawn baggage handler threads
+    int h1_id = 1, h2_id = 2;
+    pthread_create(&handler_threads[0], NULL, handler_routine, &h1_id);
+    pthread_create(&handler_threads[1], NULL, handler_routine, &h2_id);
+
+    pthread_mutex_lock(&state.lock);
+
+    while (state.students_finished < state.total_students) {
+        // Wait until all threads running in the current tick finish their actions
+        while (state.active_threads > 0) {
+            pthread_cond_wait(&state.main_cv, &state.lock);
+        }
+
+        // Fast-forward logic: Find the nearest target_time in the future
+        int next_wake_time = INT_MAX;
+
+        for (int i = 1; i <= state.total_students; i++) {
+            if (state.students[i].target_time > state.global_time && state.students[i].target_time < next_wake_time) {
+                next_wake_time = state.students[i].target_time;
+            }
+        }
+
+        if (state.officer_target_time > state.global_time && state.officer_target_time < next_wake_time)
+            next_wake_time = state.officer_target_time;
+        if (state.handler1_target_time > state.global_time && state.handler1_target_time < next_wake_time)
+            next_wake_time = state.handler1_target_time;
+        if (state.handler2_target_time > state.global_time && state.handler2_target_time < next_wake_time)
+            next_wake_time = state.handler2_target_time;
+        
+        // Jump directly to the next event if it is more than 1 tick away
+        if (next_wake_time != INT_MAX && next_wake_time > state.global_time + 1) {
+            state.global_time = next_wake_time;
+        } else {
+            state.global_time++;
+        }
+
+        // Recalculate active threads for the new time step
+        state.active_threads = 0;
+        for (int i = 1; i <= state.total_students; i++) {
+            if (state.students[i].target_time == state.global_time) {
+                state.active_threads++;
+            }
+        }
+
+        if (state.officer_target_time == state.global_time)
+            state.active_threads++;
+        if (state.handler1_target_time == state.global_time)
+            state.active_threads++;
+        if (state.handler2_target_time == state.global_time)
+            state.active_threads++;
+        
+        pthread_cond_broadcast(&state.clock_cv);
+
+        // Failsafe: Break if virtual time exceeds a reasonable threshold (remove this after thread routines are added)
+        if (state.global_time > 100)
+            break;
+    }
+    
+    pthread_mutex_unlock(&state.lock);
+
+    // Join threads (handlers are continuous, so only students and the officer are joined)
+    for (int i = 1; i <= state.total_students; i++) {
+        pthread_join(student_threads[i], NULL);
+    }
+    if (state.num_officer_arrivals > 0) {
+        pthread_join(officer_thread, NULL);
+    }
+
+    // Clean up allocated thread array
+    free(student_threads);
+
     // Clean up persistent state arrays
     free(state.students);
     free(state.officer_arrivals);
+
+    // Clean up all the synchronisation primitives
+    pthread_mutex_destroy(&state.lock);
+    pthread_cond_destroy(&state.clock_cv);
+    pthread_cond_destroy(&state.main_cv);
+    pthread_cond_destroy(&state.scanner_cv);
+    pthread_cond_destroy(&state.officer_cv);
+    pthread_cond_destroy(&state.belt_cv);
+    pthread_cond_destroy(&state.bag_ready_cv);
 
     return EXIT_SUCCESS;
 }
