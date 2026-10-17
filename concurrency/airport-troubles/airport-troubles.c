@@ -24,6 +24,7 @@ typedef struct {
     int arrival_time;
     int target_time;    // Determines when this thread wakes up next
     int is_approved;
+    int waiting_for_stamp; // Lets the officer know who to approve
     int stamp_received;
     int bag_ready;
     int bag_collected;
@@ -42,6 +43,10 @@ typedef struct {
     // Hall State
     int students_in_hall;
     int officer_in_hall;
+    int officer_waiting_for_scans;  // To prevent phantom signals
+    int students_waiting_hall;
+    int students_waiting_scanner;
+    int students_ready_for_approval;
 
     // Officer arrival tracking
     int* officer_arrivals;
@@ -61,6 +66,7 @@ typedef struct {
     pthread_cond_t officer_cv;
     pthread_cond_t belt_cv;
     pthread_cond_t bag_ready_cv;
+    pthread_cond_t stamp_cv;
 
     StudentData* students;
 } GlobalState;
@@ -78,7 +84,97 @@ void* student_routine(void* arg) {
         pthread_cond_wait(&state.clock_cv, &state.lock);
     }
 
-    // Implement student logic (enter, scan, wait for stamp, collect bag)
+    // Try to enter the hall. Block if the officer is currently inside.
+    while (state.officer_in_hall) {
+        state.students_waiting_hall++;
+        self->target_time = -1; // Suspend from clock fast-forwarding
+
+        state.active_threads--;
+        pthread_cond_signal(&state.main_cv);
+
+        pthread_cond_wait(&state.officer_cv, &state.lock);
+        state.students_waiting_hall--;
+        // Officer already incremented active_threads before waking up this routine
+    }
+
+    // Enter the hall
+    state.students_in_hall++;
+    printf("%d Student %d enters\n", state.global_time, self->id);
+
+    // Time-Step: Entering takes 1 time unit
+    self->target_time = state.global_time + 1;
+    state.active_threads--;
+    pthread_cond_signal(&state.main_cv);
+    while (state.global_time < self->target_time) {
+        pthread_cond_wait(&state.clock_cv, &state.lock);
+    }
+
+    // Try to acquire a passport scanner
+    while (state.scanners_in_use == MAX_SCANNERS) {
+        state.students_waiting_scanner++;
+        self->target_time = -1;
+
+        state.active_threads--;
+        pthread_cond_signal(&state.main_cv);
+
+        pthread_cond_wait(&state.scanner_cv, &state.lock);
+        state.students_waiting_scanner--;
+        // Another student already incremented active_threads
+    }
+
+    // Acquire scanner and execute scan
+    state.scanners_in_use++;
+    printf("%d Student %d scans passport\n", state.global_time, self->id);
+
+    // Time-Step transition: Scan takes 2 time units
+    self->target_time = state.global_time + 2;
+    state.active_threads--;
+    pthread_cond_signal(&state.main_cv);
+
+    while (state.global_time < self->target_time) {
+        pthread_cond_wait(&state.clock_cv, &state.lock);
+    }
+
+    // Release scanner and perform thread handoff if someone is waiting
+    state.scanners_in_use--;
+    if (state.students_waiting_scanner > 0) {
+        state.active_threads++;
+        pthread_cond_signal(&state.scanner_cv); // Wake exactly one waiting student
+    }
+
+    // Wait for the immigration officer to approve the batch
+    self->waiting_for_stamp = 1;
+    state.students_ready_for_approval++;
+
+    // Only handoff to the officer if they are actually blocked waiting for this routine
+    if (state.officer_waiting_for_scans && state.students_ready_for_approval == state.students_in_hall) {
+        state.active_threads++;
+        pthread_cond_signal(&state.officer_cv);
+    }
+
+    while (!self->is_approved) {
+        self->target_time = -1;
+        state.active_threads--;
+        pthread_cond_signal(&state.main_cv);
+
+        pthread_cond_wait(&state.stamp_cv, &state.lock);
+        // Officer increments active_threads for all approved students
+    }
+    self->waiting_for_stamp = 0;
+
+    printf("%d Student %d receives stamp\n", state.global_time, self->id);
+
+    // Time-Step: Receiving stamp takes 1 unit time
+    self->target_time = state.global_time + 1;
+    state.active_threads--;
+    pthread_cond_signal(&state.main_cv);
+    while (state.global_time < self->target_time) {
+        pthread_cond_wait(&state.clock_cv, &state.lock);
+    }
+
+    // Leave the hall
+    printf("%d Student %d leaves hall\n", state.global_time, self->id);
+    state.students_in_hall--;
 
     // For now, immediately finish to prevent deadlock
     state.students_finished++;
@@ -96,13 +192,70 @@ void* officer_routine(void* arg) {
     pthread_mutex_lock(&state.lock);
 
     while (state.current_officer_visits < state.num_officer_arrivals) {
+        // Wait for arrival
         while (state.global_time < state.officer_target_time) {
             pthread_cond_wait(&state.clock_cv, &state.lock);
         }
 
-        // Implement officer logic (wait for scans, approve batch)
+        // Lock the hall and enter
+        state.officer_in_hall = 1;
+        printf("%d Immigration officer 1 enters\n", state.global_time);
 
-        // For now, mark this visit complete and immediately exit the tick
+        // Time-Step: Entering takes 1 time unit
+        state.officer_target_time = state.global_time + 1;
+        state.active_threads--;
+        pthread_cond_signal(&state.main_cv);
+        while (state.global_time < state.officer_target_time) {
+            pthread_cond_wait(&state.clock_cv, &state.lock);
+        }
+
+        // Wait for all students in the hall to finish scanning
+        state.officer_waiting_for_scans = 1;
+        while (state.students_ready_for_approval < state.students_in_hall) {
+            state.officer_target_time = -1;
+            state.active_threads--;
+            pthread_cond_signal(&state.main_cv);
+
+            pthread_cond_wait(&state.officer_cv, &state.lock);
+        }
+        state.officer_waiting_for_scans = 0;
+
+        // Approve batch
+        printf("%d Immigration officer 1 approves\n", state.global_time);
+
+        // Time-Step: Approving takes 1 time unit
+        state.officer_target_time = state.global_time + 1;
+        state.active_threads--;
+        pthread_cond_signal(&state.main_cv);
+        while (state.global_time < state.officer_target_time) {
+            pthread_cond_wait(&state.clock_cv, &state.lock);
+        }
+
+        // Wake up approved students and reset
+        int approved_count = 0;
+        for (int i = 1; i <= state.total_students; i++) {
+            if (state.students[i].waiting_for_stamp && !state.students[i].is_approved) {
+                state.students[i].is_approved = 1;
+                approved_count++;
+            }
+        }
+
+        if (approved_count > 0) {
+            state.active_threads += approved_count;
+            pthread_cond_broadcast(&state.stamp_cv);
+        }
+        state.students_ready_for_approval -= approved_count;
+
+        // Leave the hall and unlock it
+        printf("%d Immigration officer 1 leaves\n", state.global_time);
+        state.officer_in_hall = 0;
+
+        if (state.students_waiting_hall > 0) {
+            state.active_threads += state.students_waiting_hall;
+            pthread_cond_broadcast(&state.officer_cv);
+        }
+
+        // Setup next visit
         state.current_officer_visits++;
         if (state.current_officer_visits < state.num_officer_arrivals) {
             state.officer_target_time = state.officer_arrivals[state.current_officer_visits];
@@ -110,6 +263,7 @@ void* officer_routine(void* arg) {
             state.officer_target_time = -1; // No more visits
         }
 
+        // Yield for the final action of this visit
         state.active_threads--;
         pthread_cond_signal(&state.main_cv);
     }
@@ -202,6 +356,7 @@ int main() {
     pthread_cond_init(&state.officer_cv, NULL);
     pthread_cond_init(&state.belt_cv, NULL);
     pthread_cond_init(&state.bag_ready_cv, NULL);
+    pthread_cond_init(&state.stamp_cv, NULL);
 
     state.global_time = -1;
     state.active_threads = 0;
@@ -309,6 +464,7 @@ int main() {
     pthread_cond_destroy(&state.officer_cv);
     pthread_cond_destroy(&state.belt_cv);
     pthread_cond_destroy(&state.bag_ready_cv);
+    pthread_cond_destroy(&state.stamp_cv);
 
     return EXIT_SUCCESS;
 }
