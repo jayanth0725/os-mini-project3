@@ -22,11 +22,13 @@ typedef struct {
 typedef struct {
     int id;
     int arrival_time;
-    int target_time;    // Determines when this thread wakes up next
+    int target_time;             // Determines when this thread wakes up next
     int is_approved;
-    int waiting_for_stamp; // Lets the officer know who to approve
+    int waiting_for_stamp;       // Lets the officer know who to approve
     int stamp_received;
     int bag_ready;
+    int bag_loading_in_progress; // Prevents handlers from claiming the same bag
+    int bag_loaded;              // Lets the student know it is on the belt   
     int bag_collected;
 } StudentData;
 
@@ -39,6 +41,10 @@ typedef struct {
     // Resource Counters
     int scanners_in_use;
     int bags_on_belt;
+    int simulation_finished;
+    int handlers_waiting_for_bags;
+    int handlers_waiting_for_belt;
+    int students_waiting_bag;
 
     // Hall State
     int students_in_hall;
@@ -67,6 +73,7 @@ typedef struct {
     pthread_cond_t belt_cv;
     pthread_cond_t bag_ready_cv;
     pthread_cond_t stamp_cv;
+    pthread_cond_t bag_loaded_cv;
 
     StudentData* students;
 } GlobalState;
@@ -164,6 +171,13 @@ void* student_routine(void* arg) {
 
     printf("%d Student %d receives stamp\n", state.global_time, self->id);
 
+    // Trigger handlers to start looking for this bag
+    self->bag_ready = 1;
+    if (state.handlers_waiting_for_bags > 0) {
+        state.active_threads++;
+        pthread_cond_signal(&state.bag_ready_cv); // Wake up exactly one handler
+    }
+
     // Time-Step: Receiving stamp takes 1 unit time
     self->target_time = state.global_time + 1;
     state.active_threads--;
@@ -176,10 +190,37 @@ void* student_routine(void* arg) {
     printf("%d Student %d leaves hall\n", state.global_time, self->id);
     state.students_in_hall--;
 
-    // For now, immediately finish to prevent deadlock
-    state.students_finished++;
+    // Wait for bag on belt
+    state.students_waiting_bag++;
+    while (!self->bag_loaded) {
+        self->target_time = -1;
+        state.active_threads--;
+        pthread_cond_signal(&state.main_cv);
 
-    // Always decrement active_threads and signal main before exiting
+        pthread_cond_wait(&state.bag_loaded_cv, &state.lock);
+    }
+    state.students_waiting_bag--;
+
+    // Collect bag
+    state.bags_on_belt--;
+    printf("%d Student %d collects bag\n", state.global_time, self->id);
+
+    // Handoff to belt_cv because a spot just opened up
+    if (state.handlers_waiting_for_belt > 0) {
+        state.active_threads++;
+        pthread_cond_signal(&state.belt_cv);
+    }
+
+    // Time-Step: Collecting bag takes 1 time unit
+    self->target_time = state.global_time + 1;
+    state.active_threads--;
+    pthread_cond_signal(&state.main_cv);
+    while (state.global_time < self->target_time) {
+        pthread_cond_wait(&state.clock_cv, &state.lock);
+    }
+
+    // Exit airport
+    state.students_finished++;
     state.active_threads--;
     pthread_cond_signal(&state.main_cv);
 
@@ -273,17 +314,72 @@ void* officer_routine(void* arg) {
 }
 
 void* handler_routine(void* arg) {
-    int id = *(int*)arg;
-    (void)id;
-    
+    int id = *(int*)arg;    
     pthread_mutex_lock(&state.lock);
 
     // Handlers loop indefinitely, waiting for bags to load. Since their target_time is initially -1, the main thread does not wait for them.
     while (1) {
-        // Implement handler logic (wait for stamped student, load bag)
+        if (state.simulation_finished)
+            break;
+        
+        // Find a bag to load
+        int target_student_id = -1;
+        for (int i = 1; i <= state.total_students; i++) {
+            if (state.students[i].bag_ready && !state.students[i].bag_loading_in_progress && !state.students[i].bag_loaded) {
+                target_student_id = i;
+                state.students[i].bag_loading_in_progress = 1; // Claim the bag
+                break;
+            }
+        }
 
-        // Block indefinitely until implemented
-        pthread_cond_wait(&state.clock_cv, &state.lock);
+        if (target_student_id == -1) {
+            state.handlers_waiting_for_bags++;
+
+            // Yield the active thread count before sleeping indefinitely
+            state.active_threads--;
+            pthread_cond_signal(&state.main_cv);
+
+            pthread_cond_wait(&state.bag_ready_cv, &state.lock);
+            state.handlers_waiting_for_bags--;
+            continue; // Loop back to check simulation_finished and find a bag
+        }
+
+        // Thread handoff: Wait for belt space
+        while (state.bags_on_belt == MAX_BELT_CAPACITY) {
+            state.handlers_waiting_for_belt++;
+            state.active_threads--;
+            pthread_cond_signal(&state.main_cv);
+
+            pthread_cond_wait(&state.belt_cv, &state.lock);
+            state.handlers_waiting_for_belt--;
+            if (state.simulation_finished)
+                break;
+        }
+
+        if (state.simulation_finished)
+            break;
+
+        // Load the bag
+        printf("%d Baggage handler %d loads bag for Student %d\n", state.global_time, id, target_student_id);
+        state.bags_on_belt++;
+        state.students[target_student_id].bag_loaded = 1;
+
+        // Thread handoff: Wake up all students waiting for a bag. Those whose bag isn't loaded will immediately yield active_threads and go back to sleep.
+        if (state.students_waiting_bag > 0) {
+            state.active_threads += state.students_waiting_bag;
+            pthread_cond_broadcast(&state.bag_loaded_cv);
+        }
+
+        // Time-Step: Loading takes 1 time unit 
+        int *my_target = (id == 1) ? &state.handler1_target_time : &state.handler2_target_time;
+        *my_target = state.global_time + 1;
+
+        state.active_threads--;
+        pthread_cond_signal(&state.main_cv);
+        while (state.global_time < *my_target) {
+            pthread_cond_wait(&state.clock_cv, &state.lock);    
+        }
+        *my_target = -1; // Reset target time so that it will be ignored by the fast-forward logic
     }
 
     pthread_mutex_unlock(&state.lock);
@@ -357,6 +453,12 @@ int main() {
     pthread_cond_init(&state.belt_cv, NULL);
     pthread_cond_init(&state.bag_ready_cv, NULL);
     pthread_cond_init(&state.stamp_cv, NULL);
+    pthread_cond_init(&state.bag_loaded_cv, NULL);
+
+    state.simulation_finished = 0;
+    state.handlers_waiting_for_bags = 0;
+    state.handlers_waiting_for_belt = 0;
+    state.students_waiting_bag = 0;
 
     state.global_time = -1;
     state.active_threads = 0;
@@ -433,21 +535,24 @@ int main() {
             state.active_threads++;
         
         pthread_cond_broadcast(&state.clock_cv);
-
-        // Failsafe: Break if virtual time exceeds a reasonable threshold (remove this after thread routines are added)
-        if (state.global_time > 100)
-            break;
     }
     
+    // Simulation finished: shut down background threads
+    state.simulation_finished = 1;
+    pthread_cond_broadcast(&state.bag_ready_cv);
+    pthread_cond_broadcast(&state.belt_cv);
+
     pthread_mutex_unlock(&state.lock);
 
-    // Join threads (handlers are continuous, so only students and the officer are joined)
+    // Join all threads
     for (int i = 1; i <= state.total_students; i++) {
         pthread_join(student_threads[i], NULL);
     }
     if (state.num_officer_arrivals > 0) {
         pthread_join(officer_thread, NULL);
     }
+    pthread_join(handler_threads[0], NULL);
+    pthread_join(handler_threads[1], NULL);
 
     // Clean up allocated thread array
     free(student_threads);
@@ -465,6 +570,7 @@ int main() {
     pthread_cond_destroy(&state.belt_cv);
     pthread_cond_destroy(&state.bag_ready_cv);
     pthread_cond_destroy(&state.stamp_cv);
+    pthread_cond_destroy(&state.bag_loaded_cv);
 
     return EXIT_SUCCESS;
 }
