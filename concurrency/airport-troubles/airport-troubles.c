@@ -74,6 +74,7 @@ typedef struct {
     pthread_cond_t bag_ready_cv;
     pthread_cond_t stamp_cv;
     pthread_cond_t bag_loaded_cv;
+    pthread_cond_t scans_done_cv;
 
     StudentData* students;
 } GlobalState;
@@ -100,8 +101,7 @@ void* student_routine(void* arg) {
         pthread_cond_signal(&state.main_cv);
 
         pthread_cond_wait(&state.officer_cv, &state.lock);
-        state.students_waiting_hall--;
-        // Officer already incremented active_threads before waking up this routine
+        // Eager decrement applied by officer
     }
 
     // Enter the hall
@@ -125,8 +125,7 @@ void* student_routine(void* arg) {
         pthread_cond_signal(&state.main_cv);
 
         pthread_cond_wait(&state.scanner_cv, &state.lock);
-        state.students_waiting_scanner--;
-        // Another student already incremented active_threads
+        // Eager decrement applied by releaser
     }
 
     // Acquire scanner and execute scan
@@ -145,6 +144,7 @@ void* student_routine(void* arg) {
     // Release scanner and perform thread handoff if someone is waiting
     state.scanners_in_use--;
     if (state.students_waiting_scanner > 0) {
+        state.students_waiting_scanner--;       // Eager decrement
         state.active_threads++;
         pthread_cond_signal(&state.scanner_cv); // Wake exactly one waiting student
     }
@@ -155,8 +155,9 @@ void* student_routine(void* arg) {
 
     // Only handoff to the officer if they are actually blocked waiting for this routine
     if (state.officer_waiting_for_scans && state.students_ready_for_approval == state.students_in_hall) {
+        state.officer_waiting_for_scans = 0; // Eager reset to prevent double-signals
         state.active_threads++;
-        pthread_cond_signal(&state.officer_cv);
+        pthread_cond_signal(&state.scans_done_cv);
     }
 
     while (!self->is_approved) {
@@ -174,6 +175,7 @@ void* student_routine(void* arg) {
     // Trigger handlers to start looking for this bag
     self->bag_ready = 1;
     if (state.handlers_waiting_for_bags > 0) {
+        state.handlers_waiting_for_bags--;        // Eager decrement
         state.active_threads++;
         pthread_cond_signal(&state.bag_ready_cv); // Wake up exactly one handler
     }
@@ -191,15 +193,15 @@ void* student_routine(void* arg) {
     state.students_in_hall--;
 
     // Wait for bag on belt
-    state.students_waiting_bag++;
     while (!self->bag_loaded) {
+        state.students_waiting_bag++;   // Moved inside loop for eager re-registration
         self->target_time = -1;
         state.active_threads--;
         pthread_cond_signal(&state.main_cv);
 
         pthread_cond_wait(&state.bag_loaded_cv, &state.lock);
+        // Eager decrement applied by handler broadcast
     }
-    state.students_waiting_bag--;
 
     // Collect bag
     state.bags_on_belt--;
@@ -207,6 +209,7 @@ void* student_routine(void* arg) {
 
     // Handoff to belt_cv because a spot just opened up
     if (state.handlers_waiting_for_belt > 0) {
+        state.handlers_waiting_for_belt--; // Eager decrement
         state.active_threads++;
         pthread_cond_signal(&state.belt_cv);
     }
@@ -257,9 +260,8 @@ void* officer_routine(void* arg) {
             state.active_threads--;
             pthread_cond_signal(&state.main_cv);
 
-            pthread_cond_wait(&state.officer_cv, &state.lock);
+            pthread_cond_wait(&state.scans_done_cv, &state.lock);
         }
-        state.officer_waiting_for_scans = 0;
 
         // Approve batch
         printf("%d Immigration officer 1 approves\n", state.global_time);
@@ -293,6 +295,7 @@ void* officer_routine(void* arg) {
 
         if (state.students_waiting_hall > 0) {
             state.active_threads += state.students_waiting_hall;
+            state.students_waiting_hall = 0; // Eager decrement for broadcast
             pthread_cond_broadcast(&state.officer_cv);
         }
 
@@ -340,7 +343,7 @@ void* handler_routine(void* arg) {
             pthread_cond_signal(&state.main_cv);
 
             pthread_cond_wait(&state.bag_ready_cv, &state.lock);
-            state.handlers_waiting_for_bags--;
+            // Eager decrement applied by student
             continue; // Loop back to check simulation_finished and find a bag
         }
 
@@ -351,7 +354,7 @@ void* handler_routine(void* arg) {
             pthread_cond_signal(&state.main_cv);
 
             pthread_cond_wait(&state.belt_cv, &state.lock);
-            state.handlers_waiting_for_belt--;
+            // Eager decrement applied by student
             if (state.simulation_finished)
                 break;
         }
@@ -367,6 +370,7 @@ void* handler_routine(void* arg) {
         // Thread handoff: Wake up all students waiting for a bag. Those whose bag isn't loaded will immediately yield active_threads and go back to sleep.
         if (state.students_waiting_bag > 0) {
             state.active_threads += state.students_waiting_bag;
+            state.students_waiting_bag = 0; // Eager decrement for broadcast
             pthread_cond_broadcast(&state.bag_loaded_cv);
         }
 
@@ -454,6 +458,7 @@ int main() {
     pthread_cond_init(&state.bag_ready_cv, NULL);
     pthread_cond_init(&state.stamp_cv, NULL);
     pthread_cond_init(&state.bag_loaded_cv, NULL);
+    pthread_cond_init(&state.scans_done_cv, NULL);
 
     state.simulation_finished = 0;
     state.handlers_waiting_for_bags = 0;
@@ -485,6 +490,7 @@ int main() {
 
     // Spawn baggage handler threads
     int h1_id = 1, h2_id = 2;
+    state.active_threads += 2; // Give initial tickets for their startup yield
     pthread_create(&handler_threads[0], NULL, handler_routine, &h1_id);
     pthread_create(&handler_threads[1], NULL, handler_routine, &h2_id);
 
@@ -571,6 +577,7 @@ int main() {
     pthread_cond_destroy(&state.bag_ready_cv);
     pthread_cond_destroy(&state.stamp_cv);
     pthread_cond_destroy(&state.bag_loaded_cv);
+    pthread_cond_destroy(&state.scans_done_cv);
 
     return EXIT_SUCCESS;
 }
