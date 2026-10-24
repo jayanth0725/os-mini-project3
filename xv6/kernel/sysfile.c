@@ -504,3 +504,39 @@ sys_pipe(void)
   }
   return 0;
 }
+
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], path[MAXPATH];
+  struct inode *ip;
+
+  // Fetch target and path arguments from user space
+  if (argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0) {
+    return -1;
+  }
+
+  // Wrap filesystem operations in a transaction
+  begin_op();
+
+  // Allocate a new inode for the symlink path
+  // create() returns the inode lock
+  ip = create(path, T_SYMLINK, 0, 0);
+  if (ip == 0) {
+    end_op();
+    return -1;
+  }
+
+  // Write the target path into the new symlink's data blocks. The target is already copied into a kernel buffer.
+  if (writei(ip, 0, (uint64)target, 0, strlen(target)) != strlen(target)) {
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  // Release the inode lock and close the transaction
+  iunlockput(ip);
+  end_op();
+
+  return 0;
+}
