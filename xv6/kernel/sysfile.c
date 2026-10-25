@@ -256,7 +256,8 @@ create(char *path, short type, short major, short minor)
   if ((ip = dirlookup(dp, name, 0)) != 0) {
     iunlockput(dp);
     ilock(ip);
-    if (type == T_FILE && (ip->type == T_FILE || ip->type == T_DEVICE))
+    // Allow T_SYMLINK to be returned so sys_open can follow it
+    if (type == T_FILE && (ip->type == T_FILE || ip->type == T_DEVICE || ip->type == T_SYMLINK))
       return ip;
     iunlockput(ip);
     return 0;
@@ -309,6 +310,7 @@ sys_open(void)
   struct file *f;
   struct inode *ip;
   int n;
+  int depth = 0;
 
   argint(1, &omode);
   if ((n = argstr(0, path, MAXPATH)) < 0)
@@ -316,22 +318,49 @@ sys_open(void)
 
   begin_op();
 
-  if (omode & O_CREATE) {
-    ip = create(path, T_FILE, 0, 0);
-    if (ip == 0) {
-      end_op();
-      return -1;
+  while (1) {
+    if (omode & O_CREATE) {
+      ip = create(path, T_FILE, 0, 0);
+      if (ip == 0) {
+        end_op();
+        return -1;
+      }
+    } else {
+      if ((ip = namei(path)) == 0) {
+        end_op();
+        return -1;
+      }
+      ilock(ip);
+      if (ip->type == T_DIR && omode != O_RDONLY) {
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
     }
-  } else {
-    if ((ip = namei(path)) == 0) {
-      end_op();
-      return -1;
-    }
-    ilock(ip);
-    if (ip->type == T_DIR && omode != O_RDONLY) {
+
+    // Check if the current inode is a symlink and whether permission is given to follow it
+    if (ip->type == T_SYMLINK && !(omode & O_NOFOLLOW)) {
+      if (depth >= 10) {
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+      depth++;
+
+      // Read the target path directly into 'path' to be used in the next loop iteration
+      int bytes_read = readi(ip, 0, (uint64)path, 0, MAXPATH - 1);
+      if (bytes_read <= 0) {
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+      path[bytes_read] = '\0';
+
+      // Release the current symlink before looping to acquire the next link or file
       iunlockput(ip);
-      end_op();
-      return -1;
+    } else {
+      // Not a symlink, or a O_NOFOLLOW is set. The target inode has been found.
+      break;
     }
   }
 
