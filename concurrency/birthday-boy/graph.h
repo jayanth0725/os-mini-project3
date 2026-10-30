@@ -1,6 +1,9 @@
 #ifndef GRAPH_H
 #define GRAPH_H
 
-// Core graph and thread structures to be defined
+typedef struct {
+    int src;
+    int dest;
+} Edge;
 
 #endif
