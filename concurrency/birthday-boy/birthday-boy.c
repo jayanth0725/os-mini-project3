@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include "graph.h"
 
 int main(void) {
@@ -28,6 +29,20 @@ int main(void) {
         edges[2 * i + 1].dest = u;
     }
 
+    _Atomic int *distances = malloc(V * sizeof(_Atomic int));
+    if (!distances) {
+        free(edges);
+        return 1;
+    }
+
+    for (int i = 0; i < V; i++) {
+        atomic_init(&distances[i], 1e9);
+    }
+
+    // The distance from the source node N to itself is 0
+    atomic_init(&distances[N], 0);
+
+    free(distances);
     free(edges);
     return EXIT_SUCCESS;
 }
