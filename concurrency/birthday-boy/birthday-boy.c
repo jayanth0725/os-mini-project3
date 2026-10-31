@@ -66,10 +66,13 @@ int main(void) {
     int remainder = total_edges % T;
     int current_edge = 0;
 
+    _Atomic bool global_updated;
+    atomic_init(&global_updated, false);
+
     for (int i = 0; i < T; i++) {
         thread_args[i].start_idx = current_edge;
 
-        // Assign the base chuk size, giving any leftover edges to the final thread
+        // Assign the base chunk size, giving any leftover edges to the final thread
         int chunk = edges_per_thread + (i == T - 1 ? remainder : 0);
 
         thread_args[i].end_idx = current_edge + chunk;
@@ -77,6 +80,7 @@ int main(void) {
         thread_args[i].distances = distances;
         thread_args[i].edges = edges;
         thread_args[i].barrier = &barrier;
+        thread_args[i].global_updated = &global_updated;
 
         // Spawn the worker thread with its assigned partitioned bounds
         pthread_create(&threads[i], NULL, bellman_ford_worker, &thread_args[i]);

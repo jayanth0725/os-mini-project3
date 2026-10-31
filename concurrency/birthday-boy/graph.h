@@ -3,6 +3,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 
 // Represents a single directed edge for the Bellman-Ford graph
 typedef struct {
@@ -18,6 +19,7 @@ typedef struct {
     _Atomic int *distances;         // Shared lock-free array tracking shortest path lengths
     Edge *edges;                    // Pointer to the shared array of all directed edges
     pthread_barrier_t *barrier;     // Shared synchronisation barrier for iteration boundaries
+    _Atomic bool *global_updated;   // Tracks if any edge relaxation occurred during the current iteration
 } ThreadData;
 
 // Thread function for concurrent Bellman-Ford shortest-path computation
