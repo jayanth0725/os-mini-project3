@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include "graph.h"
 
 int main(void) {
@@ -42,6 +43,55 @@ int main(void) {
     // The distance from the source node N to itself is 0
     atomic_init(&distances[N], 0);
 
+    // Initialise barrier to synchronise all T threads at the end of each Bellman-Ford iteration
+    pthread_barrier_t barrier;
+    pthread_barrier_init(&barrier, NULL, T);
+
+    pthread_t *threads = malloc(T * sizeof(pthread_t));
+    ThreadData *thread_args = malloc(T * sizeof(ThreadData));
+
+    // Handle memory allocation failure
+    if (!threads || !thread_args) {
+        free(threads);
+        free(thread_args);
+        free(distances);
+        free(edges);
+        pthread_barrier_destroy(&barrier);
+        return EXIT_FAILURE;
+    }
+
+    // Determine static edge partitioning base chunk and remainder
+    int total_edges = 2 * E;
+    int edges_per_thread = total_edges / T;
+    int remainder = total_edges % T;
+    int current_edge = 0;
+
+    for (int i = 0; i < T; i++) {
+        thread_args[i].start_idx = current_edge;
+
+        // Assign the base chuk size, giving any leftover edges to the final thread
+        int chunk = edges_per_thread + (i == T - 1 ? remainder : 0);
+
+        thread_args[i].end_idx = current_edge + chunk;
+        thread_args[i].V = V;
+        thread_args[i].distances = distances;
+        thread_args[i].edges = edges;
+        thread_args[i].barrier = &barrier;
+
+        // Spawn the worker thread with its assigned partitioned bounds
+        pthread_create(&threads[i], NULL, bellman_ford_worker, &thread_args[i]);
+        current_edge += chunk;
+    }
+
+    // Suspend main thread execution until all worker threads terminate
+    for (int i = 0; i < T; i++) {
+        pthread_join(threads[i], NULL);
+    }
+
+    // Clean up synchronisation primitives, thread pool memory, distances, and edges
+    pthread_barrier_destroy(&barrier);
+    free(threads);
+    free(thread_args);
     free(distances);
     free(edges);
     return EXIT_SUCCESS;
