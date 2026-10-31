@@ -92,6 +92,12 @@ int main(void) {
         pthread_join(threads[i], NULL);
     }
 
+    // Print the calculated shortest path distances
+    for (int i = 0; i < V; i++) {
+        printf("%d%s", atomic_load_explicit(&distances[i], memory_order_relaxed), i == V - 1 ? "" : " ");
+    }
+    printf("\n");
+    
     // Clean up synchronisation primitives, thread pool memory, distances, and edges
     pthread_barrier_destroy(&barrier);
     free(threads);
