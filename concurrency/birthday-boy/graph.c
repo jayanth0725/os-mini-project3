@@ -35,18 +35,21 @@ void *bellman_ford_worker(void *arg) {
         // Barrier 1: Wait for all threads to finish checking/relaxing edges
         int wait_status = pthread_barrier_wait(barrier);
 
-        // Early Termination Check
-        if (!atomic_load_explicit(global_updated, memory_order_relaxed)) {
-            break;
-        }
+        // Read the global flag locally before the serial thread resets it
+        bool local_updated = atomic_load_explicit(global_updated, memory_order_relaxed);
 
-        // Safely Reset Flag: PTHREAD_BARRIER_SERIAL_THREAD is returned to exactly one thread
+        // Barrier 2: Ensure all threads have finished reading before any modifications
+        pthread_barrier_wait(barrier);
+
+        // Safely Reset Flag: Only one thread does this, after every other thread has read it
         if (wait_status == PTHREAD_BARRIER_SERIAL_THREAD) {
             atomic_store_explicit(global_updated, false, memory_order_relaxed);
         }
 
-        // Barrier 2: Ensure the reset is complete before any thread begins the next iteration
-        pthread_barrier_wait(barrier);
+        // Early Termination Check using the safely captured local state
+        if (!local_updated) {
+            break;
+        }
     }
 
     return NULL;
