@@ -46,6 +46,9 @@ void *bellman_ford_worker(void *arg) {
             atomic_store_explicit(global_updated, false, memory_order_relaxed);
         }
 
+        // Barrier 3: Ensure the reset completes before any thread begins the next iteration
+        pthread_barrier_wait(barrier);
+
         // Early Termination Check using the safely captured local state
         if (!local_updated) {
             break;
