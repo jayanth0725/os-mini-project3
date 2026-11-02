@@ -24,6 +24,8 @@ def run_benchmark(V, E, N, T, iterations=5):
         total_time += (time.perf_counter() - start)
     return total_time / iterations
 
+IIIT_USERNAME = "jayanth.raveendra"
+
 # Runtime vs V (Fixed T=4)
 V_vals = [100, 500, 1000, 2000, 5000]
 runtimes_v = []
@@ -53,6 +55,14 @@ plt.plot(T_vals, runtimes_t, marker='o', color='green')
 plt.xlabel('Threads (T)')
 plt.ylabel('Runtime (s)')
 plt.title('Runtime vs T (Fixed V=1000, E=10000)')
+
+# Watermark
+plt.text(
+    0.95, 0.95, IIIT_USERNAME,
+    ha="right", va="top",
+    transform=plt.gca().transAxes,
+    fontsize=10, color="gray", alpha=0.7,
+)
 
 plt.tight_layout()
 plt.savefig('performance_analysis.png')
