@@ -43,9 +43,13 @@ int main(void) {
     // The distance from the source node N to itself is 0
     atomic_init(&distances[N], 0);
 
-    // Initialise barrier to synchronise all T threads at the end of each Bellman-Ford iteration
-    pthread_barrier_t barrier;
-    pthread_barrier_init(&barrier, NULL, T);
+    // Initialise custom barrier with T participating threads and generation counter 0
+    CustomBarrier barrier;
+    pthread_mutex_init(&barrier.mutex, NULL);
+    pthread_cond_init(&barrier.cond, NULL);
+    barrier.trip_count = T;
+    barrier.current_count = 0;
+    barrier.generation = 0;
 
     pthread_t *threads = malloc(T * sizeof(pthread_t));
     ThreadData *thread_args = malloc(T * sizeof(ThreadData));
@@ -56,7 +60,8 @@ int main(void) {
         free(thread_args);
         free(distances);
         free(edges);
-        pthread_barrier_destroy(&barrier);
+        pthread_mutex_destroy(&barrier.mutex);
+        pthread_cond_destroy(&barrier.cond);
         return EXIT_FAILURE;
     }
 
@@ -99,7 +104,8 @@ int main(void) {
     printf("\n");
     
     // Clean up synchronisation primitives, thread pool memory, distances, and edges
-    pthread_barrier_destroy(&barrier);
+    pthread_mutex_destroy(&barrier.mutex);
+    pthread_cond_destroy(&barrier.cond);
     free(threads);
     free(thread_args);
     free(distances);
