@@ -2,7 +2,6 @@
 #define GRAPH_H
 
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 
 // Generation-based reusable barrier implementation using mutex and condition variable
@@ -25,10 +24,12 @@ typedef struct {
     int start_idx;                  // Starting index of this thread's assigned edge chunk
     int end_idx;                    // Non-inclusive ending index of the edge chunk
     int V;                          // Total number of vertices in the graph
-    _Atomic int *distances;         // Shared lock-free array tracking shortest path lengths
+    int *distances;                 // Shared array tracking shortest path lengths
     Edge *edges;                    // Pointer to the shared array of all directed edges
     CustomBarrier *barrier;         // Shared synchronisation barrier for iteration boundaries
-    _Atomic bool *global_updated;   // Tracks if any edge relaxation occurred during the current iteration
+    bool *global_updated;           // Tracks if any edge relaxation occurred during the current iteration
+    pthread_mutex_t *vertex_locks;  // Array of mutexes protecting individual vertex distances
+    pthread_mutex_t *flag_lock;     // Mutex protecting the global_updated flag
 } ThreadData;
 
 // Thread function for concurrent Bellman-Ford shortest-path computation

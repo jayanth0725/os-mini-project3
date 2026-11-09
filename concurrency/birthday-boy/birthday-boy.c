@@ -1,6 +1,5 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdatomic.h>
 #include <pthread.h>
 #include "graph.h"
 
@@ -30,18 +29,18 @@ int main(void) {
         edges[2 * i + 1].dest = u;
     }
 
-    _Atomic int *distances = malloc(V * sizeof(_Atomic int));
+    int *distances = malloc(V * sizeof(int));
     if (!distances) {
         free(edges);
         return 1;
     }
 
     for (int i = 0; i < V; i++) {
-        atomic_init(&distances[i], 1e9);
+        distances[i] = 1e9;
     }
 
     // The distance from the source node N to itself is 0
-    atomic_init(&distances[N], 0);
+    distances[N] = 0;
 
     // Initialise custom barrier with T participating threads and generation counter 0
     CustomBarrier barrier;
@@ -51,6 +50,23 @@ int main(void) {
     barrier.current_count = 0;
     barrier.generation = 0;
 
+    // Allocate and initialise vertex locks
+    pthread_mutex_t *vertex_locks = malloc(V * sizeof(pthread_mutex_t));
+    if (!vertex_locks) {
+        free(distances);
+        free(edges);
+        pthread_mutex_destroy(&barrier.mutex);
+        pthread_cond_destroy(&barrier.cond);
+        return EXIT_FAILURE;
+    }
+    for (int i = 0; i < V; i++) {
+        pthread_mutex_init(&vertex_locks[i], NULL);
+    }
+
+    // Initialise lock for the global update flag
+    pthread_mutex_t flag_lock;
+    pthread_mutex_init(&flag_lock, NULL);
+
     pthread_t *threads = malloc(T * sizeof(pthread_t));
     ThreadData *thread_args = malloc(T * sizeof(ThreadData));
 
@@ -58,6 +74,11 @@ int main(void) {
     if (!threads || !thread_args) {
         free(threads);
         free(thread_args);
+        for (int i = 0; i < V; i++) {
+            pthread_mutex_destroy(&vertex_locks[i]);
+        }
+        free(vertex_locks);
+        pthread_mutex_destroy(&flag_lock);
         free(distances);
         free(edges);
         pthread_mutex_destroy(&barrier.mutex);
@@ -71,8 +92,7 @@ int main(void) {
     int remainder = total_edges % T;
     int current_edge = 0;
 
-    _Atomic bool global_updated;
-    atomic_init(&global_updated, false);
+    bool global_updated = false;
 
     for (int i = 0; i < T; i++) {
         thread_args[i].start_idx = current_edge;
@@ -86,6 +106,8 @@ int main(void) {
         thread_args[i].edges = edges;
         thread_args[i].barrier = &barrier;
         thread_args[i].global_updated = &global_updated;
+        thread_args[i].vertex_locks = vertex_locks;
+        thread_args[i].flag_lock = &flag_lock;
 
         // Spawn the worker thread with its assigned partitioned bounds
         pthread_create(&threads[i], NULL, bellman_ford_worker, &thread_args[i]);
@@ -99,11 +121,16 @@ int main(void) {
 
     // Print the calculated shortest path distances
     for (int i = 0; i < V; i++) {
-        printf("%d%s", atomic_load_explicit(&distances[i], memory_order_relaxed), i == V - 1 ? "" : " ");
+        printf("%d%s", distances[i], i == V - 1 ? "" : " ");
     }
     printf("\n");
     
     // Clean up synchronisation primitives, thread pool memory, distances, and edges
+    for (int i = 0; i < V; i++) {
+        pthread_mutex_destroy(&vertex_locks[i]);
+    }
+    free(vertex_locks);
+    pthread_mutex_destroy(&flag_lock);
     pthread_mutex_destroy(&barrier.mutex);
     pthread_cond_destroy(&barrier.cond);
     free(threads);
