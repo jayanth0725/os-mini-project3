@@ -17,12 +17,15 @@ typedef struct {
     int time;
     ActorType type;
     int id;
+    int input_index;
 } Event;
 
 typedef struct {
     int id;
     int arrival_time;
     int target_time;             // Determines when this thread wakes up next
+    int input_index;
+    int has_arrived;
     int is_approved;
     int waiting_for_stamp;       // Lets the officer know who to approve
     int stamp_received;
@@ -33,10 +36,16 @@ typedef struct {
 } StudentData;
 
 typedef struct {
+    int time;
+    int input_index;
+    int has_arrived;
+} OfficerVisit;
+
+typedef struct {
     int global_time;
-    int active_threads; // Number of threads executing in the current time step
+    int active_threads;             // Number of threads executing in the current time step
     int total_students;
-    int students_finished; // Track how many students have fully exited the airport
+    int students_finished;          // Track how many students have fully exited the airport
 
     // Resource Counters
     int scanners_in_use;
@@ -55,7 +64,7 @@ typedef struct {
     int students_ready_for_approval;
 
     // Officer arrival tracking
-    int* officer_arrivals;
+    OfficerVisit* officer_visits;
     int num_officer_arrivals;
     int current_officer_visits;
 
@@ -67,7 +76,8 @@ typedef struct {
     // Synchronisation Primitives
     pthread_mutex_t lock;
     pthread_cond_t clock_cv;
-    pthread_cond_t main_cv;     // Coordinator waits on this
+    pthread_cond_t arrival_cv;
+    pthread_cond_t main_cv;         // Coordinator waits on this
     pthread_cond_t scanner_cv;
     pthread_cond_t officer_cv;
     pthread_cond_t belt_cv;
@@ -91,6 +101,33 @@ void* student_routine(void* arg) {
     while (state.global_time < self->target_time) {
         pthread_cond_wait(&state.clock_cv, &state.lock);
     }
+
+    // Enforce input line ordering for actors arriving at the same timestamp
+    int can_arrive = 0;
+    while (!can_arrive) {
+        can_arrive = 1;
+        // Wait until all preceding students with the same arrival time have arrived
+        for (int i = 1; i <= state.total_students; i++) {
+            if (state.students[i].arrival_time == self->arrival_time && state.students[i].input_index < self->input_index && !state.students[i].has_arrived) {
+                can_arrive = 0;
+                break;
+            }
+        }
+        // Wait until any preceding officer visit at the same arrival time has arrived
+        if (can_arrive) {
+            for (int i = 0; i < state.num_officer_arrivals; i++) {
+                if (state.officer_visits[i].time == self->arrival_time && state.officer_visits[i].input_index < self->input_index && !state.officer_visits[i].has_arrived) {
+                    can_arrive = 0;
+                    break;
+                }
+            }
+        }
+        if (!can_arrive) {
+            pthread_cond_wait(&state.arrival_cv, &state.lock);
+        }
+    }
+    self->has_arrived = 1;
+    pthread_cond_broadcast(&state.arrival_cv);
 
     // Try to enter the hall. Block if the officer is currently inside.
     while (state.officer_in_hall) {
@@ -172,14 +209,6 @@ void* student_routine(void* arg) {
 
     printf("%d Student %d receives stamp\n", state.global_time, self->id);
 
-    // Trigger handlers to start looking for this bag
-    self->bag_ready = 1;
-    if (state.handlers_waiting_for_bags > 0) {
-        state.handlers_waiting_for_bags--;        // Eager decrement
-        state.active_threads++;
-        pthread_cond_signal(&state.bag_ready_cv); // Wake up exactly one handler
-    }
-
     // Time-Step: Receiving stamp takes 1 unit time
     self->target_time = state.global_time + 1;
     state.active_threads--;
@@ -188,9 +217,25 @@ void* student_routine(void* arg) {
         pthread_cond_wait(&state.clock_cv, &state.lock);
     }
 
+    // Trigger handlers to start looking for this bag
+    self->bag_ready = 1;
+    if (state.handlers_waiting_for_bags > 0) {
+        state.handlers_waiting_for_bags--;        // Eager decrement
+        state.active_threads++;
+        pthread_cond_signal(&state.bag_ready_cv); // Wake up exactly one handler
+    }
+
     // Leave the hall
     printf("%d Student %d leaves hall\n", state.global_time, self->id);
     state.students_in_hall--;
+
+    // Time-Step transition for leaving hall
+    self->target_time = state.global_time + 1;
+    state.active_threads--;
+    pthread_cond_signal(&state.main_cv);
+    while (state.global_time < self->target_time) {
+        pthread_cond_wait(&state.clock_cv, &state.lock);
+    }
 
     // Wait for bag on belt
     while (!self->bag_loaded) {
@@ -240,6 +285,27 @@ void* officer_routine(void* arg) {
         while (state.global_time < state.officer_target_time) {
             pthread_cond_wait(&state.clock_cv, &state.lock);
         }
+
+        // Enforce input line ordering for officer visit against same-timestamp student arrivals
+        int my_time = state.officer_visits[state.current_officer_visits].time;
+        int my_idx = state.officer_visits[state.current_officer_visits].input_index;
+
+        int can_arrive = 0;
+        while (!can_arrive) {
+            can_arrive = 1;
+            // Wait until all preceding students with the same arrival time have arrived
+            for (int i = 1; i <= state.total_students; i++) {
+                if (state.students[i].arrival_time == my_time && state.students[i].input_index < my_idx && !state.students[i].has_arrived) {
+                    can_arrive = 0;
+                    break;
+                }
+            }
+            if (!can_arrive) {
+                pthread_cond_wait(&state.arrival_cv, &state.lock);
+            }
+        }
+        state.officer_visits[state.current_officer_visits].has_arrived = 1;
+        pthread_cond_broadcast(&state.arrival_cv);
 
         // Lock the hall and enter
         state.officer_in_hall = 1;
@@ -302,7 +368,7 @@ void* officer_routine(void* arg) {
         // Setup next visit
         state.current_officer_visits++;
         if (state.current_officer_visits < state.num_officer_arrivals) {
-            state.officer_target_time = state.officer_arrivals[state.current_officer_visits];
+            state.officer_target_time = state.officer_visits[state.current_officer_visits].time;
         } else {
             state.officer_target_time = -1; // No more visits
         }
@@ -363,7 +429,7 @@ void* handler_routine(void* arg) {
             break;
 
         // Load the bag
-        printf("%d Baggage handler %d loads bag for Student %d\n", state.global_time, id, target_student_id);
+        printf("%d Baggage handler %d loads bag for Student %d\n", state.global_time, id, state.students[target_student_id].id);
         state.bags_on_belt++;
         state.students[target_student_id].bag_loaded = 1;
 
@@ -406,6 +472,7 @@ int main() {
     for (int i = 0; i < N; i++) {
         char actor_word1[32];
         scanf("%d %s", &events[i].time, actor_word1);
+        events[i].input_index = i;
 
         if (strcmp(actor_word1, "Student") == 0) {
             scanf("%d", &events[i].id);
@@ -421,26 +488,44 @@ int main() {
 
     // Allocate persistent state arrays
     state.students = calloc(state.total_students + 1, sizeof(StudentData));
-    state.officer_arrivals = malloc(state.num_officer_arrivals * sizeof(int));
+    state.officer_visits = malloc(state.num_officer_arrivals * sizeof(OfficerVisit));
     state.current_officer_visits = 0;
 
     int officer_idx = 0;
 
-    // Second Pass: Populate global state before freeing the temporary events buffer
+    // Second Pass: Populate global state sequentially to safely support arbitrary student IDs
+    int student_idx = 1;
     for (int i = 0; i < N; i++) {
         if (events[i].type == STUDENT) {
-            int sid = events[i].id;
-            state.students[sid].id = sid;
-            state.students[sid].arrival_time = events[i].time;
-            state.students[sid].target_time = events[i].time;   // Initial wake up time
+            state.students[student_idx].id = events[i].id;
+            state.students[student_idx].arrival_time = events[i].time;
+            state.students[student_idx].target_time = events[i].time;   // Initial wake up time
+
+            state.students[student_idx].input_index = events[i].input_index;
+            state.students[student_idx].has_arrived = 0;
+            student_idx++;
         } else if (events[i].type == OFFICER) {
-            state.officer_arrivals[officer_idx++] = events[i].time;
+            state.officer_visits[officer_idx].time = events[i].time;
+            state.officer_visits[officer_idx].input_index = events[i].input_index;
+            state.officer_visits[officer_idx].has_arrived = 0;
+            officer_idx++;
+        }
+    }
+
+    // Sort officer visits chronologically to handle unordered input timestamps
+    for (int i = 0; i < state.num_officer_arrivals - 1; i++) {
+        for (int j = 0; j < state.num_officer_arrivals - i - 1; j++) {
+            if (state.officer_visits[j].time > state.officer_visits[j + 1].time) {
+                OfficerVisit temp = state.officer_visits[j];
+                state.officer_visits[j] = state.officer_visits[j + 1];
+                state.officer_visits[j + 1] = temp;
+            }
         }
     }
 
     // Set the officer's first target time (if they exist in the input)
     if (state.num_officer_arrivals > 0) {
-        state.officer_target_time = state.officer_arrivals[0];
+        state.officer_target_time = state.officer_visits[0].time;
     } else {
         state.officer_target_time = -1;
     }
@@ -451,6 +536,7 @@ int main() {
     // Initialise synchronisation primitives
     pthread_mutex_init(&state.lock, NULL);
     pthread_cond_init(&state.clock_cv, NULL);
+    pthread_cond_init(&state.arrival_cv, NULL);
     pthread_cond_init(&state.main_cv, NULL);
     pthread_cond_init(&state.scanner_cv, NULL);
     pthread_cond_init(&state.officer_cv, NULL);
@@ -496,7 +582,8 @@ int main() {
 
     pthread_mutex_lock(&state.lock);
 
-    while (state.students_finished < state.total_students) {
+    // Run coordinator until all students finish and all scheduled officer visits complete
+    while (state.students_finished < state.total_students || state.current_officer_visits < state.num_officer_arrivals) {
         // Wait until all threads running in the current tick finish their actions
         while (state.active_threads > 0) {
             pthread_cond_wait(&state.main_cv, &state.lock);
@@ -565,11 +652,12 @@ int main() {
 
     // Clean up persistent state arrays
     free(state.students);
-    free(state.officer_arrivals);
+    free(state.officer_visits);
 
     // Clean up all the synchronisation primitives
     pthread_mutex_destroy(&state.lock);
     pthread_cond_destroy(&state.clock_cv);
+    pthread_cond_destroy(&state.arrival_cv);
     pthread_cond_destroy(&state.main_cv);
     pthread_cond_destroy(&state.scanner_cv);
     pthread_cond_destroy(&state.officer_cv);
